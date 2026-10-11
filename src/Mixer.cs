@@ -199,8 +199,20 @@ namespace VolumeKeeper
         string headerText = "";
         int separatorY = -1;
         DateTime hiddenAt = DateTime.MinValue;
+        // ミキサーで一時的に表示しているデバイス名（null なら設定の再生デバイス）。音量の自動復元の対象は変えない
+        string viewDevice;
+        bool deviceMenuOpen, headerHover;
 
-        public string EndpointPattern;
+        string endpointPattern;
+        // 設定の再生デバイス。設定が変わったら、一時的な表示の切り替えも元に戻す
+        public string EndpointPattern
+        {
+            get { return endpointPattern; }
+            set { if (endpointPattern != value) { endpointPattern = value; viewDevice = null; signature = null; } }
+        }
+
+        string ViewPattern { get { return viewDevice ?? EndpointPattern; } }
+        Rectangle HeaderRect { get { return new Rectangle(0, 0, ClientSize.Width, (int)(30 * s)); } }
 
         // ユーザーがミキサーでアプリの音量やミュートを操作したとき（対象セッションのインスタンスID）
         public event Action<IEnumerable<string>> SessionsAdjusted;
@@ -215,7 +227,7 @@ namespace VolumeKeeper
 
         public MixerForm(string endpointPattern)
         {
-            EndpointPattern = endpointPattern;
+            this.endpointPattern = endpointPattern;
             using (var g = CreateGraphics()) s = g.DpiX / 96f;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -295,7 +307,95 @@ namespace VolumeKeeper
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
-            HideMixer();
+            // デバイス一覧のメニューを開いている間は閉じない
+            if (!deviceMenuOpen) HideMixer();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool hover = HeaderRect.Contains(e.Location);
+            if (hover == headerHover) return;
+            headerHover = hover;
+            Cursor = hover ? Cursors.Hand : Cursors.Default;
+            Invalidate(HeaderRect);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!headerHover) return;
+            headerHover = false;
+            Cursor = Cursors.Default;
+            Invalidate(HeaderRect);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            if (e.Button == MouseButtons.Left && HeaderRect.Contains(e.Location)) ShowDeviceMenu();
+        }
+
+        // 上部のデバイス名をクリックしたときの、表示するデバイスの一覧
+        void ShowDeviceMenu()
+        {
+            var menu = new ContextMenuStrip();
+            var configured = new ToolStripMenuItem("設定のデバイス（" + (string.IsNullOrEmpty(EndpointPattern) ? "既定の再生デバイス" : EndpointPattern) + "）")
+            {
+                Checked = viewDevice == null,
+            };
+            configured.Click += delegate { SwitchView(null); };
+            menu.Items.Add(configured);
+            menu.Items.Add(new ToolStripSeparator());
+
+            string defaultName = null;
+            try
+            {
+                var def = Audio.FindEndpoint("");
+                if (def != null) defaultName = def.Name;
+            }
+            catch { }
+            try
+            {
+                foreach (var ep in Audio.GetEndpoints())
+                {
+                    if (ep.State != 1 || string.IsNullOrEmpty(ep.Name)) continue;
+                    string name = ep.Name;
+                    var item = new ToolStripMenuItem(name + (name == defaultName ? "（既定）" : ""))
+                    {
+                        Checked = viewDevice != null && viewDevice == name,
+                    };
+                    item.Click += delegate { SwitchView(name); };
+                    menu.Items.Add(item);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("再生デバイスの一覧を取得できません: " + ex.Message);
+            }
+
+            Theme.ApplyTo(menu);
+            deviceMenuOpen = true;
+            menu.Closed += (sender, e) =>
+            {
+                deviceMenuOpen = false;
+                // ほかのアプリをクリックしてメニューが閉じた場合は、ミキサーも閉じる。項目を選んだときや Esc では閉じない
+                bool focusLost = e.CloseReason == ToolStripDropDownCloseReason.AppFocusChange && Form.ActiveForm != this;
+                BeginInvoke(new Action(() =>
+                {
+                    if (focusLost) HideMixer();
+                    menu.Dispose();
+                }));
+            };
+            menu.Show(this, new Point((int)(10 * s), HeaderRect.Bottom));
+        }
+
+        void SwitchView(string deviceName)
+        {
+            viewDevice = deviceName;
+            signature = null;
+            RefreshRows();
+            Activate();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -339,12 +439,18 @@ namespace VolumeKeeper
         {
             try
             {
-                endpoint = Audio.FindEndpoint(EndpointPattern);
+                endpoint = Audio.FindEndpoint(ViewPattern);
+                // 切り替えて表示していたデバイスが無くなったら（ヘッドホンの電源を切ったなど）、設定のデバイスに戻す
+                if (endpoint == null && viewDevice != null)
+                {
+                    viewDevice = null;
+                    endpoint = Audio.FindEndpoint(ViewPattern);
+                }
                 var groups = new List<KeyValuePair<string, List<Session>>>();
                 if (endpoint != null)
                 {
                     // 同じアプリの複数プロセス（Discord、Chromeなど）は1行にまとめる
-                    groups = Audio.GetSessions(EndpointPattern)
+                    groups = Audio.GetSessions(ViewPattern)
                         .GroupBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
                         .OrderBy(x => x.Key == "System" ? 0 : 1)
                         .ThenBy(x => AppInfo.TitleFor(x.First()), StringComparer.CurrentCultureIgnoreCase)
@@ -386,15 +492,16 @@ namespace VolumeKeeper
             separatorY = -1;
             if (endpoint == null)
             {
-                headerText = string.IsNullOrEmpty(EndpointPattern)
+                headerText = (string.IsNullOrEmpty(EndpointPattern)
                     ? "既定の再生デバイスが見つかりません"
-                    : "「" + EndpointPattern + "」の再生デバイスが見つかりません";
+                    : "「" + EndpointPattern + "」の再生デバイスが見つかりません") + "  ▾";
                 body.Visible = false;
                 Height = (int)(64 * s);
             }
             else
             {
-                headerText = endpoint.Name;
+                // 設定と別のデバイスを表示しているときは、自動復元の対象外であることを示す
+                headerText = endpoint.Name + (viewDevice != null ? "（表示のみ）" : "") + "  ▾";
                 var master = AddRow(this, null, "全体の音量", LoadAppIcon(), y, ClientSize.Width);
                 master.VolumeChanged += delegate { if (endpoint != null) endpoint.Volume = master.Volume; };
                 master.MuteToggled += delegate { if (endpoint != null) endpoint.Muted = master.Muted; };
@@ -449,7 +556,7 @@ namespace VolumeKeeper
             base.OnPaint(e);
             TextRenderer.DrawText(e.Graphics, headerText, Theme.SmallFont,
                 new Rectangle((int)(14 * s), (int)(8 * s), Width - (int)(28 * s), (int)(20 * s)),
-                Theme.SubText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                headerHover ? Theme.Text : Theme.SubText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             if (separatorY >= 0)
                 using (var pen = new Pen(Theme.Separator, 1))
                     e.Graphics.DrawLine(pen, 14 * s, separatorY, Width - 14 * s, separatorY);
