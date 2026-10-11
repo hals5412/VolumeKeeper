@@ -306,6 +306,12 @@ namespace VolumeKeeper
             {
                 if (!created)
                 {
+                    // AppWatcher などから重複して起動された場合は、画面を出さずに黙って終了する
+                    if (Array.IndexOf(args, "--background") >= 0)
+                    {
+                        Log.Write("すでに起動しているため終了しました（--background）");
+                        return;
+                    }
                     int msg = Array.IndexOf(args, "--toggle") >= 0 ? ToggleMessage : SettingsMessage;
                     PostMessage((IntPtr)0xFFFF /* HWND_BROADCAST */, msg, IntPtr.Zero, IntPtr.Zero);
                     return;
