@@ -169,12 +169,13 @@ namespace VolumeKeeper
         Dictionary<string, string> known = new Dictionary<string, string>();
         // 初回の設定に失敗した回数（インスタンスID → 回数）
         Dictionary<string, int> failures = new Dictionary<string, int>();
-        // ミキサーでユーザーが操作したセッション（インスタンスID → アプリのキー。キーは次の確認で埋める）。
+        // ミキサーでユーザーが操作したセッション（インスタンスID → アプリのキー。キーはミキサーの行から受け取る）。
         // 初回の再試行も再確認もしない。セッションが消えるか、そのアプリの設定値や対象デバイスが変わると解除する
         Dictionary<string, string> userAdjusted = new Dictionary<string, string>();
 
         // 適用直後にWindowsが保存値で上書きすることがあるため、少し後にもう一度確認する
-        class Recheck { public DateTime Due; public float Before; public int Attempts; }
+        // Due は Environment.TickCount（時計の変更に左右されない経過ミリ秒）
+        class Recheck { public int Due; public float Before; public int Attempts; }
         Dictionary<string, Recheck> recheck = new Dictionary<string, Recheck>();
 
         // 対象デバイスが変わったときに呼ぶ。今あるセッションすべてに設定値を適用し直す
@@ -183,6 +184,7 @@ namespace VolumeKeeper
             known.Clear();
             failures.Clear();
             userAdjusted.Clear();
+            recheck.Clear();
         }
 
         // 音量の設定値が変わった（または追加された）アプリだけ、今あるセッションにも適用し直す
@@ -196,11 +198,12 @@ namespace VolumeKeeper
         }
 
         // ミキサーでユーザーが音量やミュートを操作したセッションは、初回の再試行でも再確認でも上書きしない
-        public void Protect(IEnumerable<string> instanceIds)
+        public void Protect(string key, IEnumerable<string> instanceIds)
         {
             foreach (var id in instanceIds)
             {
-                if (!userAdjusted.ContainsKey(id)) userAdjusted[id] = null;
+                // キーを最初から入れておき、次の確認より前に設定値が変わっても Reapply で解除できるようにする
+                userAdjusted[id] = key;
                 recheck.Remove(id);
                 failures.Remove(id);
             }
@@ -230,7 +233,7 @@ namespace VolumeKeeper
                     {
                         Log.Write(name + ": " + Log.Percent(before) + " -> " + Log.Percent(level));
                         failures.Remove(s.InstanceId);
-                        recheck[s.InstanceId] = new Recheck { Due = DateTime.Now.AddSeconds(6), Before = before };
+                        recheck[s.InstanceId] = new Recheck { Due = unchecked(Environment.TickCount + 6000), Before = before };
                         current[s.InstanceId] = s.Key;
                     }
                     else
@@ -250,7 +253,7 @@ namespace VolumeKeeper
                     continue;
                 }
                 current[s.InstanceId] = s.Key;
-                if (recheck.TryGetValue(s.InstanceId, out pending) && DateTime.Now >= pending.Due)
+                if (recheck.TryGetValue(s.InstanceId, out pending) && unchecked(Environment.TickCount - pending.Due) >= 0)
                 {
                     // Windowsが元の値に戻したとみられる場合だけ設定し直す。別の値に変わっていればユーザーの操作として残す
                     if (Math.Abs(s.Volume - pending.Before) >= 0.005f || Math.Abs(s.Volume - level) <= 0.005f)

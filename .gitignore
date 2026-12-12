@@ -3,3 +3,4 @@ obj/
 dist/
 *.log
 *.log.old
+REVIEW.md

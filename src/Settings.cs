@@ -57,9 +57,18 @@ namespace VolumeKeeper
             root.Controls.Add(BuildButtons(), 0, 2);
 
             RefreshCandidates();
-            Shown += delegate { grid.ClearSelection(); };
-            // CreateGraphics でハンドルは作成済みなので、部品を並べ終えたここで配色を当てる
+            // 部品の配色はここで当てる。入力欄や表のダーク表示（SetWindowTheme）は各部品のハンドルが要るので、表示時にもう一度当てる
             OnThemeChanged(this, EventArgs.Empty);
+            Shown += delegate { OnThemeChanged(this, EventArgs.Empty); grid.ClearSelection(); };
+            // ホットキー欄にフォーカスがあるまま閉じると Leave が来ないことがあるので、閉じたら必ず戻す
+            FormClosed += delegate { tray.ResumeHotkey(); };
+            // 音量欄に不正な値が入ったまま × で閉じると、入力チェックが閉じるのを止めてしまうので許可する（保存はしない）
+            FormClosing += (sender, e) =>
+            {
+                if (e.CloseReason != CloseReason.UserClosing) return;
+                grid.CancelEdit();
+                e.Cancel = false;
+            };
             Theme.Changed += OnThemeChanged;
         }
 
@@ -100,8 +109,16 @@ namespace VolumeKeeper
 
             deviceBox = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDown };
             deviceBox.Items.Add(DefaultDeviceLabel);
-            foreach (var e in Audio.GetEndpoints())
-                if (e.State == 1 && !string.IsNullOrEmpty(e.Name)) deviceBox.Items.Add(e.Name);
+            try
+            {
+                foreach (var e in Audio.GetEndpoints())
+                    if (e.State == 1 && !string.IsNullOrEmpty(e.Name)) deviceBox.Items.Add(e.Name);
+            }
+            catch (Exception ex)
+            {
+                // オーディオサービスが止まっているときなども、設定画面は開けるようにする
+                Log.Write("設定画面で再生デバイスの一覧を取得できません: " + ex.Message);
+            }
             deviceBox.Text = config.EndpointPattern.Length == 0 ? DefaultDeviceLabel : config.EndpointPattern;
             deviceBox.TextChanged += delegate { RefreshCandidates(); };
             AddField(table, 0, "対象の再生デバイス", deviceBox, "一覧から選ぶか、デバイス名の一部を入力（例：USB）");
@@ -145,6 +162,8 @@ namespace VolumeKeeper
             var key = e.KeyCode;
             if (key == Keys.Back || key == Keys.Delete) { hotkeyBox.Text = ""; return; }
             if (key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu || key == Keys.LWin || key == Keys.RWin) return;
+            // Enter は確定のつもりで押すことが多いので、ホットキーにしない
+            if (key == Keys.Return) return;
             var parts = new List<string>();
             if (e.Control) parts.Add("Ctrl");
             if (e.Shift) parts.Add("Shift");
@@ -238,7 +257,9 @@ namespace VolumeKeeper
         FlowLayoutPanel BuildButtons()
         {
             var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Margin = new Padding(0, S(8), 0, 0) };
-            var cancel = new Button { Text = "キャンセル", AutoSize = true, DialogResult = DialogResult.Cancel };
+            // 音量欄に不正な値が入ったままでも閉じられるよう、キャンセルでは入力チェックをしない
+            var cancel = new Button { Text = "キャンセル", AutoSize = true, DialogResult = DialogResult.Cancel, CausesValidation = false };
+            cancel.Click += delegate { grid.CancelEdit(); };
             cancel.Click += delegate { Close(); };
             var apply = new Button { Text = "適用", AutoSize = true };
             apply.Click += delegate { Save(); };
@@ -343,12 +364,17 @@ namespace VolumeKeeper
         {
             if (grid.Columns[e.ColumnIndex].Name != "Level") return;
             int v;
-            if (!int.TryParse(Convert.ToString(e.FormattedValue), out v) || v < 0 || v > 100)
+            if (!TryParseLevel(e.FormattedValue, out v))
             {
                 grid.Rows[e.RowIndex].ErrorText = "0〜100 の数値を入力してください";
                 e.Cancel = true;
             }
             else grid.Rows[e.RowIndex].ErrorText = "";
+        }
+
+        static bool TryParseLevel(object value, out int level)
+        {
+            return int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out level) && level >= 0 && level <= 100;
         }
 
         bool Save()
@@ -362,7 +388,15 @@ namespace VolumeKeeper
                 Theme = ThemeValues[Math.Max(0, themeBox.SelectedIndex)],
             };
             foreach (DataGridViewRow row in grid.Rows)
-                config.Levels[(string)row.Tag] = int.Parse(Convert.ToString(row.Cells["Level"].Value), CultureInfo.InvariantCulture) / 100f;
+            {
+                int level;
+                if (!TryParseLevel(row.Cells["Level"].Value, out level))
+                {
+                    MessageBox.Show(this, row.Cells["Title"].Value + " の音量は 0〜100 の数値にしてください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+                config.Levels[(string)row.Tag] = level / 100f;
+            }
             try
             {
                 config.Save(tray.ConfigPath);

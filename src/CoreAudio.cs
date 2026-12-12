@@ -216,7 +216,7 @@ namespace VolumeKeeper
             try
             {
                 if (store.GetValue(ref FriendlyNameKey, out v) < 0 || v.vt != 31 /* VT_LPWSTR */) return "";
-                return Marshal.PtrToStringUni(v.p);
+                return Marshal.PtrToStringUni(v.p) ?? "";
             }
             finally
             {
@@ -371,11 +371,9 @@ namespace VolumeKeeper
                 info.MeterInfo = s as IAudioMeterInformation;
                 result.Add(info);
             }
-            // 見えなくなったセッションのキャッシュは捨てる
-            var alive = new HashSet<string>();
-            foreach (var s in result) alive.Add(s.InstanceId);
-            foreach (var id in new List<string>(pathCache.Keys))
-                if (!alive.Contains(id)) pathCache.Remove(id);
+            // キャッシュは全デバイス共通。ミキサーで別のデバイスを表示しているときに消し合わないよう、
+            // 見えなくなったものを都度消すのではなく、たまりすぎたら一度空にする（インスタンスIDにPIDと実行ファイルが入るので古い項目が残っても取り違えない）
+            if (pathCache.Count > 256) pathCache.Clear();
             return result;
         }
     }

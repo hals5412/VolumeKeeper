@@ -257,7 +257,7 @@ namespace VolumeKeeper
             if (mixer == null)
             {
                 mixer = new MixerForm(config.EndpointPattern);
-                mixer.SessionsAdjusted += ids => keeper.Protect(ids);
+                mixer.SessionsAdjusted += (key, ids) => keeper.Protect(key, ids);
             }
             mixer.ShowMixer();
         }

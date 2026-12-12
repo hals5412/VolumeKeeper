@@ -144,7 +144,6 @@ namespace VolumeKeeper
             {
                 control.BackColor = p.Dark ? p.Input : SystemColors.Window;
                 control.ForeColor = p.Dark ? p.Text : SystemColors.WindowText;
-                var combo = control as ComboBox;
                 if (control.IsHandleCreated) SetWindowTheme(control.Handle, p.Dark ? "DarkMode_CFD" : null, null);
             }
             else if (control is Button)

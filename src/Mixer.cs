@@ -163,10 +163,16 @@ namespace VolumeKeeper
             if (VolumeChanged != null) VolumeChanged(this, EventArgs.Empty);
         }
 
-        // ホイール1目盛りで2%動かす
+        // ホイール1目盛り（120）で2%動かす。高精度タッチパッドの細かい回転は、1目盛り分たまってから動かす
+        int wheelRest;
         public void ApplyWheel(int delta)
         {
-            SetVolumeByUser((float)Math.Round(volume + (delta > 0 ? 0.02f : -0.02f), 2));
+            if (wheelRest != 0 && Math.Sign(wheelRest) != Math.Sign(delta)) wheelRest = 0;
+            wheelRest += delta;
+            int notches = wheelRest / 120;
+            if (notches == 0) return;
+            wheelRest -= notches * 120;
+            SetVolumeByUser((float)Math.Round(volume + notches * 0.02f, 2));
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -222,7 +228,11 @@ namespace VolumeKeeper
         string signature;
         string headerText = "";
         int separatorY = -1;
-        DateTime hiddenAt = DateTime.MinValue;
+        // 閉じた時刻（Environment.TickCount）。時計の変更に左右されないよう経過ミリ秒で測る
+        int hiddenAt;
+        bool hiddenOnce;
+        // 開いたときのモニター。表示中に行が増減しても、カーソルのある別のモニターへ移らないようにする
+        Screen screen;
         // ミキサーで一時的に表示しているデバイス名（null なら設定の再生デバイス）。音量の自動復元の対象は変えない
         string viewDevice;
         bool deviceMenuOpen, headerHover;
@@ -238,16 +248,16 @@ namespace VolumeKeeper
         string ViewPattern { get { return viewDevice ?? EndpointPattern; } }
         Rectangle HeaderRect { get { return new Rectangle(0, 0, ClientSize.Width, (int)(30 * s)); } }
 
-        // ユーザーがミキサーでアプリの音量やミュートを操作したとき（対象セッションのインスタンスID）
-        public event Action<IEnumerable<string>> SessionsAdjusted;
+        // ユーザーがミキサーでアプリの音量やミュートを操作したとき（アプリのキー, 対象セッションのインスタンスID）
+        public event Action<string, IEnumerable<string>> SessionsAdjusted;
 
         void RaiseAdjusted(VolumeRow row)
         {
-            if (SessionsAdjusted != null) SessionsAdjusted(row.Sessions.Select(x => x.InstanceId).ToList());
+            if (SessionsAdjusted != null) SessionsAdjusted(row.Key, row.Sessions.Select(x => x.InstanceId).ToList());
         }
 
         // 画面外クリックで閉じた直後のトレイクリックで、すぐ開き直さないための判定
-        public bool JustHidden { get { return (DateTime.Now - hiddenAt).TotalMilliseconds < 300; } }
+        public bool JustHidden { get { return hiddenOnce && unchecked(Environment.TickCount - hiddenAt) < 300; } }
 
         public MixerForm(string endpointPattern)
         {
@@ -309,6 +319,7 @@ namespace VolumeKeeper
         {
             // 前回と別のモニター（作業領域の高さが違う）で開く場合もあるので、毎回組み立て直す
             signature = null;
+            screen = Screen.FromPoint(Cursor.Position);
             RefreshRows();
             PlaceNearTray();
             Show();
@@ -325,7 +336,8 @@ namespace VolumeKeeper
             meterTimer.Stop();
             Application.RemoveMessageFilter(this);
             Hide();
-            hiddenAt = DateTime.Now;
+            hiddenAt = Environment.TickCount;
+            hiddenOnce = true;
             // 閉じている間は音量オブジェクトを持ち続けない
             endpoint = null;
             foreach (var row in rows) { row.Sessions.Clear(); row.Level = 0; }
@@ -334,6 +346,7 @@ namespace VolumeKeeper
         // 1回の更新で下げる量。上がるときはすぐ追従し、下がるときはゆっくり落とす
         const float MeterDecay = 0.04f;
         const float MeterRangeDb = 50;
+        bool meterErrorLogged;
 
         void UpdateMeters()
         {
@@ -346,8 +359,10 @@ namespace VolumeKeeper
                     float peak = 0;
                     if (i == 0 && row.Key == null)
                     {
-                        // デバイス全体のメーターはマスター音量を掛ける前の値なので、実際の出力に合わせて掛ける
-                        if (endpoint != null) peak = endpoint.Peak * endpoint.Volume;
+                        // デバイス全体のメーターはマスター音量を掛ける前の値なので、実際の出力に合わせて掛ける。
+                        // デバイスを抜いた直後などで読めないときは 0（鳴っていない）として続ける
+                        if (endpoint != null)
+                            try { peak = endpoint.Peak * endpoint.Volume; } catch (COMException) { }
                     }
                     else
                     {
@@ -360,9 +375,12 @@ namespace VolumeKeeper
             }
             catch (Exception ex)
             {
-                meterTimer.Stop();
-                Log.Write("レベルメーター更新エラー: " + ex.Message);
+                // 一時的な失敗でメーターを止めない。ログが埋まらないよう、続けて失敗している間は1回だけ書く
+                if (!meterErrorLogged) Log.Write("レベルメーター更新エラー: " + ex.Message);
+                meterErrorLogged = true;
+                return;
             }
+            meterErrorLogged = false;
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -471,9 +489,11 @@ namespace VolumeKeeper
             base.OnFormClosing(e);
         }
 
+        Screen CurrentScreen { get { return screen ?? Screen.FromPoint(Cursor.Position); } }
+
         void PlaceNearTray()
         {
-            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            var area = CurrentScreen.WorkingArea;
             int margin = (int)(12 * s);
             Location = new Point(area.Right - Width - margin, area.Bottom - Height - margin);
         }
@@ -564,8 +584,9 @@ namespace VolumeKeeper
                 // 設定と別のデバイスを表示しているときは、自動復元の対象外であることを示す
                 headerText = endpoint.Name + (viewDevice != null ? "（表示のみ）" : "") + "  ▾";
                 var master = AddRow(this, null, "全体の音量", LoadAppIcon(), y, ClientSize.Width);
-                master.VolumeChanged += delegate { if (endpoint != null) endpoint.Volume = master.Volume; };
-                master.MuteToggled += delegate { if (endpoint != null) endpoint.Muted = master.Muted; };
+                // デバイスを抜いた直後などは失敗する。次の更新で表示が実際の値に戻る
+                master.VolumeChanged += delegate { TryEndpoint(() => endpoint.Volume = master.Volume); };
+                master.MuteToggled += delegate { TryEndpoint(() => endpoint.Muted = master.Muted); };
                 y += master.Height;
                 separatorY = y + (int)(4 * s);
                 y += (int)(9 * s);
@@ -573,7 +594,7 @@ namespace VolumeKeeper
                 // 作業領域の高さを超える分はスクロールにする
                 int rowHeight = (int)(VolumeRow.BaseHeight * s);
                 int contentHeight = groups.Count * rowHeight;
-                int maxBodyHeight = Math.Max(rowHeight, Screen.FromPoint(Cursor.Position).WorkingArea.Height - (int)(24 * s) - y - (int)(8 * s));
+                int maxBodyHeight = Math.Max(rowHeight, CurrentScreen.WorkingArea.Height - (int)(24 * s) - y - (int)(8 * s));
                 int bodyHeight = Math.Min(contentHeight, maxBodyHeight);
                 int rowWidth = ClientSize.Width - (contentHeight > bodyHeight ? SystemInformation.VerticalScrollBarWidth : 0);
                 body.SetBounds(0, y, ClientSize.Width, bodyHeight);
@@ -593,6 +614,13 @@ namespace VolumeKeeper
             ResumeLayout();
             if (Visible) PlaceNearTray();
             Invalidate();
+        }
+
+        void TryEndpoint(Action action)
+        {
+            if (endpoint == null) return;
+            try { action(); }
+            catch (Exception ex) { Log.Write("全体の音量を変更できません: " + ex.Message); }
         }
 
         VolumeRow AddRow(Control parent, string key, string title, Icon icon, int y, int width)
