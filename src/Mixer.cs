@@ -47,8 +47,11 @@ namespace VolumeKeeper
     // 1行分（アイコン・名前・スライダー・%表示）。アイコンのクリックでミュート切り替え
     class VolumeRow : Control
     {
+        // 行の高さ（DPI 100% のとき）。スライダーの下に出力レベルのメーターを置く
+        public const int BaseHeight = 56;
+
         readonly float s;
-        float volume;
+        float volume, level;
         bool muted, hover;
 
         public Icon AppIcon;
@@ -63,7 +66,7 @@ namespace VolumeKeeper
         {
             s = scale;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            Height = (int)(52 * s);
+            Height = (int)(BaseHeight * s);
             BackColor = Theme.Background;
         }
 
@@ -71,6 +74,13 @@ namespace VolumeKeeper
         {
             get { return volume; }
             set { if (Math.Abs(volume - value) > 0.0001f) { volume = value; Invalidate(); } }
+        }
+
+        // 今出ている音の大きさ（0〜1、表示用に補正済み）。0 ならメーターを描かない
+        public float Level
+        {
+            get { return level; }
+            set { if (Math.Abs(level - value) > 0.002f) { level = value; Invalidate(MeterRect); } }
         }
 
         public bool Muted
@@ -83,6 +93,8 @@ namespace VolumeKeeper
         int TrackLeft { get { return (int)(56 * s); } }
         int TrackRight { get { return Width - (int)(60 * s); } }
         int TrackY { get { return (int)(36 * s); } }
+        int MeterY { get { return (int)(48 * s); } }
+        Rectangle MeterRect { get { return new Rectangle(TrackLeft - 2, MeterY - 2, TrackRight - TrackLeft + 4, (int)(3 * s) + 4); } }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -121,6 +133,16 @@ namespace VolumeKeeper
             float ri = (Dragging ? 5 : 4) * s;
             using (var b = new SolidBrush(fill))
                 g.FillEllipse(b, x - ri, TrackY - ri, ri * 2, ri * 2);
+
+            // 音が出ているときだけ、スライダーの下にレベルメーターを描く
+            if (level > 0.001f)
+            {
+                float h = Math.Max(2, 3 * s);
+                using (var b = new SolidBrush(Color.FromArgb(Theme.IsDark ? 70 : 110, Theme.Track)))
+                    g.FillRectangle(b, TrackLeft, MeterY, TrackRight - TrackLeft, h);
+                using (var b = new SolidBrush(muted ? Theme.MutedFill : Theme.Meter))
+                    g.FillRectangle(b, TrackLeft, MeterY, (TrackRight - TrackLeft) * level, h);
+            }
 
             TextRenderer.DrawText(g, Math.Round(volume * 100).ToString(), Theme.TitleFont,
                 new Rectangle(TrackRight + (int)(10 * s), TrackY - (int)(11 * s), Width - TrackRight - (int)(22 * s), (int)(22 * s)),
@@ -191,6 +213,8 @@ namespace VolumeKeeper
         const int WM_MOUSEWHEEL = 0x020A;
         readonly float s;
         readonly Timer refreshTimer = new Timer { Interval = 400 };
+        // レベルメーターは動きが分かるよう、音量表示より細かく更新する
+        readonly Timer meterTimer = new Timer { Interval = 40 };
         readonly List<VolumeRow> rows = new List<VolumeRow>();
         // アプリ別の行を入れる領域。画面に収まらないときはスクロールする
         readonly Panel body = new Panel { AutoScroll = true };
@@ -239,6 +263,7 @@ namespace VolumeKeeper
             Text = "VolumeKeeper";
             DoubleBuffered = true;
             refreshTimer.Tick += delegate { RefreshRows(); };
+            meterTimer.Tick += delegate { UpdateMeters(); };
             Controls.Add(body);
             Theme.Changed += OnThemeChanged;
             OnThemeChanged(this, EventArgs.Empty);
@@ -289,6 +314,7 @@ namespace VolumeKeeper
             Show();
             Activate();
             refreshTimer.Start();
+            meterTimer.Start();
             Application.AddMessageFilter(this);
         }
 
@@ -296,12 +322,47 @@ namespace VolumeKeeper
         {
             if (!Visible) return;
             refreshTimer.Stop();
+            meterTimer.Stop();
             Application.RemoveMessageFilter(this);
             Hide();
             hiddenAt = DateTime.Now;
             // 閉じている間は音量オブジェクトを持ち続けない
             endpoint = null;
-            foreach (var row in rows) row.Sessions.Clear();
+            foreach (var row in rows) { row.Sessions.Clear(); row.Level = 0; }
+        }
+
+        // 1回の更新で下げる量。上がるときはすぐ追従し、下がるときはゆっくり落とす
+        const float MeterDecay = 0.04f;
+        const float MeterRangeDb = 50;
+
+        void UpdateMeters()
+        {
+            if (rows.Count == 0) return;
+            try
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    var row = rows[i];
+                    float peak = 0;
+                    if (i == 0 && row.Key == null)
+                    {
+                        // デバイス全体のメーターはマスター音量を掛ける前の値なので、実際の出力に合わせて掛ける
+                        if (endpoint != null) peak = endpoint.Peak * endpoint.Volume;
+                    }
+                    else
+                    {
+                        foreach (var x in row.Sessions) peak = Math.Max(peak, x.Peak);
+                    }
+                    // 小さな音も見えるよう、-50dB〜0dB を 0〜1 に割り当てる
+                    float target = peak <= 0 ? 0 : Math.Max(0, 1 + 20 * (float)Math.Log10(peak) / MeterRangeDb);
+                    row.Level = target >= row.Level ? target : Math.Max(target, row.Level - MeterDecay);
+                }
+            }
+            catch (Exception ex)
+            {
+                meterTimer.Stop();
+                Log.Write("レベルメーター更新エラー: " + ex.Message);
+            }
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -510,7 +571,7 @@ namespace VolumeKeeper
                 y += (int)(9 * s);
 
                 // 作業領域の高さを超える分はスクロールにする
-                int rowHeight = (int)(52 * s);
+                int rowHeight = (int)(VolumeRow.BaseHeight * s);
                 int contentHeight = groups.Count * rowHeight;
                 int maxBodyHeight = Math.Max(rowHeight, Screen.FromPoint(Cursor.Position).WorkingArea.Height - (int)(24 * s) - y - (int)(8 * s));
                 int bodyHeight = Math.Min(contentHeight, maxBodyHeight);

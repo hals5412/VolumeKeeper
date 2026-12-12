@@ -12,7 +12,7 @@ namespace VolumeKeeper
         class Palette
         {
             public bool Dark;
-            public Color Background, Hover, Text, SubText, Track, Accent, MutedFill, Separator, ThumbRing, Input, Button, Border, Selection;
+            public Color Background, Hover, Text, SubText, Track, Accent, Meter, MutedFill, Separator, ThumbRing, Input, Button, Border, Selection;
         }
 
         static readonly Palette DarkPalette = new Palette
@@ -24,6 +24,7 @@ namespace VolumeKeeper
             SubText = Color.FromArgb(160, 160, 160),
             Track = Color.FromArgb(95, 95, 95),
             Accent = Color.FromArgb(76, 194, 255),
+            Meter = Color.FromArgb(108, 203, 95),
             MutedFill = Color.FromArgb(120, 120, 120),
             Separator = Color.FromArgb(60, 60, 60),
             ThumbRing = Color.FromArgb(69, 69, 69),
@@ -42,6 +43,7 @@ namespace VolumeKeeper
             SubText = Color.FromArgb(96, 96, 96),
             Track = Color.FromArgb(160, 160, 160),
             Accent = Color.FromArgb(0, 103, 192),
+            Meter = Color.FromArgb(16, 137, 62),
             MutedFill = Color.FromArgb(150, 150, 150),
             Separator = Color.FromArgb(220, 220, 220),
             ThumbRing = Color.FromArgb(255, 255, 255),
@@ -67,6 +69,8 @@ namespace VolumeKeeper
         public static Color SubText { get { return current.SubText; } }
         public static Color Track { get { return current.Track; } }
         public static Color Accent { get { return current.Accent; } }
+        // レベルメーター（音が出ている様子）
+        public static Color Meter { get { return current.Meter; } }
         public static Color MutedFill { get { return current.MutedFill; } }
         public static Color Separator { get { return current.Separator; } }
         public static Color ThumbRing { get { return current.ThumbRing; } }

@@ -105,6 +105,26 @@ namespace VolumeKeeper
         [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
     }
 
+    // 再生中の音の大きさ（ピーク値 0〜1）。デバイスは Activate、セッションは IAudioSessionControl からの QueryInterface で得る
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioMeterInformation
+    {
+        [PreserveSig] int GetPeakValue(out float peak);
+    }
+
+    static class AudioMeter
+    {
+        // 取得できない・失敗したときは 0（鳴っていない扱い）
+        public static float Peak(IAudioMeterInformation meter)
+        {
+            if (meter == null) return 0;
+            float v;
+            try { return meter.GetPeakValue(out v) >= 0 ? Math.Min(1, Math.Max(0, v)) : 0; }
+            catch (COMException) { return 0; }
+            catch (InvalidCastException) { return 0; }
+        }
+    }
+
     public class Endpoint
     {
         public string Id;
@@ -117,7 +137,11 @@ namespace VolumeKeeper
     public class EndpointControl
     {
         internal IAudioEndpointVolume Control;
+        internal IAudioMeterInformation MeterInfo;
         public string Name;
+
+        // デバイス全体の出力レベル（マスター音量を掛ける前の値）
+        public float Peak { get { return AudioMeter.Peak(MeterInfo); } }
 
         public float Volume
         {
@@ -136,6 +160,7 @@ namespace VolumeKeeper
     public class Session
     {
         internal ISimpleAudioVolume Control;
+        internal IAudioMeterInformation MeterInfo;
         public string EndpointName;
         public string InstanceId;
         public int ProcessId;
@@ -147,6 +172,9 @@ namespace VolumeKeeper
 
         // 「System」はシステム音（PID 0）を表す
         public string Key { get { return ProcessId == 0 ? "System" : ProcessName; } }
+
+        // このセッションが今出している音のピーク値（0〜1）
+        public float Peak { get { return AudioMeter.Peak(MeterInfo); } }
 
         public bool SetVolume(float level)
         {
@@ -174,6 +202,7 @@ namespace VolumeKeeper
         const int AudioSessionStateExpired = 2;
         const string EndpointVolumeIid = "5CDF2C82-841E-4546-9722-0CF74078229A";
         const string SessionManagerIid = "77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F";
+        const string MeterIid = "C02216F6-8C67-4B5B-9D00-D008E73E0064";
         static PropertyKey FriendlyNameKey = new PropertyKey { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
 
         [DllImport("ole32.dll")]
@@ -270,8 +299,14 @@ namespace VolumeKeeper
         {
             var d = TargetDevice(pattern);
             if (d == null) return null;
-            try { return new EndpointControl { Name = FriendlyName(d), Control = Activate<IAudioEndpointVolume>(d, EndpointVolumeIid) }; }
+            EndpointControl ep;
+            try { ep = new EndpointControl { Name = FriendlyName(d), Control = Activate<IAudioEndpointVolume>(d, EndpointVolumeIid) }; }
             catch (COMException) { return null; }
+            // メーターが取れなくても音量操作はできるようにする
+            try { ep.MeterInfo = Activate<IAudioMeterInformation>(d, MeterIid); }
+            catch (COMException) { }
+            catch (InvalidCastException) { }
+            return ep;
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -333,6 +368,7 @@ namespace VolumeKeeper
                 info.Control = (ISimpleAudioVolume)s;
                 if (info.Control.GetMasterVolume(out info.Volume) < 0) continue;
                 info.Control.GetMute(out info.Muted);
+                info.MeterInfo = s as IAudioMeterInformation;
                 result.Add(info);
             }
             // 見えなくなったセッションのキャッシュは捨てる
